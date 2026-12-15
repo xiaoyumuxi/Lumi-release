@@ -7,8 +7,10 @@ import subprocess
 SOURCE = 'xiaoyumuxi/Lumi'
 PUBLIC = 'xiaoyumuxi/Lumi-release'
 PLATFORMS = ('macOS-arm64.dmg', 'Windows-x64.exe', 'Android-arm64.apk')
+DESKTOP_PLATFORMS = ('macOS-arm64', 'Windows-x64')
 SUMS = 'SHA256SUMS'
 PATCH_SUMS = 'SHA256SUMS.bsdiff'
+UPDATE_SUMS = 'SHA256SUMS.update'
 VERSION = r'(?:0|[1-9][0-9]{0,14})'
 TAG = re.compile(rf'v{VERSION}\.{VERSION}\.{VERSION}')
 # Pin the original, installer-only manifest, including its line endings and order.
@@ -28,6 +30,16 @@ def version(tag):
 def installers(tag):
     version(tag)
     return {suffix: f'Lumi-{tag[1:]}-{suffix}' for suffix in PLATFORMS}
+
+
+def update_zips(tag):
+    version(tag)
+    return {plat: f'Lumi-{tag[1:]}-{plat}.update.zip' for plat in DESKTOP_PLATFORMS}
+
+
+def update_manifests(tag):
+    version(tag)
+    return {plat: f'Lumi-{tag[1:]}-{plat}.update.json' for plat in DESKTOP_PLATFORMS}
 
 
 def worthwhile(size, full):
@@ -81,10 +93,33 @@ def previous(history, tag):
     return result
 
 
+def previous_update(history, tag):
+    """Greatest lower stable numeric version containing each desktop .update.zip."""
+    current = version(tag)
+    result = {}
+    for old in sorted(history, key=version, reverse=True):
+        item = history[old]
+        if version(old) >= current or not stable(item):
+            continue
+        names = {a['name'] for a in item['assets']}
+        for plat, name in update_zips(old).items():
+            if name in names and plat not in result:
+                result[plat] = old
+        if len(result) == len(DESKTOP_PLATFORMS):
+            break
+    return result
+
+
 def patch_names(history, tag):
     full = installers(tag)
     return {f'{full[s]}.from-{old[1:]}.bsdiff': full[s]
             for s, old in previous(history, tag).items()}
+
+
+def update_delta_names(history, tag):
+    full = update_zips(tag)
+    return {f'Lumi-{tag[1:]}-{plat}.from-{old[1:]}.update.zip': full[plat]
+            for plat, old in previous_update(history, tag).items()}
 
 
 def positive(value):
@@ -111,8 +146,10 @@ def assets(repo, item, allowed):
                 (repo == PUBLIC and item['draft'] is True and re.fullmatch(
                     re.escape(base) + r'untagged-[0-9a-f]+/' + re.escape(name), url)),
                 'Invalid asset URL')
-        if name in (SUMS, PATCH_SUMS):
+        if name in (SUMS, PATCH_SUMS, UPDATE_SUMS):
             require(a['size'] <= 4096, 'Oversized manifest')
+        elif name.endswith('.update.json'):
+            require(a['size'] <= 4 * 1024 * 1024, 'Oversized update manifest')
         files[name] = a
     return files
 
@@ -140,10 +177,14 @@ def source_files(history, tag, directory, *, baseline=False):
     require(item['tag_name'] == tag and stable(item), 'Not a published stable release')
     full = set(installers(tag).values())
     patches = patch_names(history, tag) if tag != 'v0.0.1' else {}
-    files = assets(SOURCE, item, full | patches.keys() | {SUMS, PATCH_SUMS})
+    uzips = set(update_zips(tag).values())
+    umanifests = set(update_manifests(tag).values())
+    udeltas = update_delta_names(history, tag) if tag != 'v0.0.1' else {}
+    allowed = full | patches.keys() | uzips | umanifests | udeltas.keys() | {SUMS, PATCH_SUMS, UPDATE_SUMS}
+    files = assets(SOURCE, item, allowed)
     require(SUMS in files and (baseline or full <= files.keys()), 'Missing installers or SHA256SUMS')
     if tag == 'v0.0.1':
-        require(files[SUMS]['digest'] == 'sha256:' + FIRST_SUMS and PATCH_SUMS not in files,
+        require(files[SUMS]['digest'] == 'sha256:' + FIRST_SUMS and PATCH_SUMS not in files and UPDATE_SUMS not in files,
                 'Changed legacy release')
     directory.mkdir(exist_ok=True)
     check_sums(files, SUMS, full & files.keys(), directory)
@@ -151,6 +192,11 @@ def source_files(history, tag, directory, *, baseline=False):
         require(worthwhile(files[name]['size'], files[patches[name]]['size']), 'Oversized patch')
     if PATCH_SUMS in files:
         check_sums(files, PATCH_SUMS, patches.keys() & files.keys(), directory)
+    for name in udeltas.keys() & files.keys():
+        require(worthwhile(files[name]['size'], files[udeltas[name]]['size']), 'Oversized update delta')
+    if UPDATE_SUMS in files:
+        update_members = (uzips | umanifests | udeltas.keys()) & files.keys()
+        check_sums(files, UPDATE_SUMS, update_members, directory)
     return files
 
 
@@ -165,7 +211,7 @@ def upload_missing(repo, item, existing, paths):
         else:
             pending.append(path)
     require(not pending or not item.get('immutable'), 'Immutable release: cannot append assets')
-    for path in pending:  # The patch manifest is deliberately uploaded last.
+    for path in pending:  # The manifest/sums file is deliberately uploaded last.
         subprocess.run(['gh', 'release', 'upload', item['tag_name'], str(path),
                         '-R', 'github.com/' + repo], check=True, timeout=600)
 
