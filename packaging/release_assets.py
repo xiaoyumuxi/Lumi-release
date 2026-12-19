@@ -157,8 +157,10 @@ def verify_nsh(tag, old, files, directory, public):
     verify_signature(directory, public)
     manifest = json.loads((directory / LATEST).read_bytes())
     archives = nsh_archives(tag)
-    require(set(manifest) == {'id', 'version', 'platforms'} and manifest['id'] == APP_ID
-            and manifest['version'] == tag[1:] and manifest['platforms'].keys() == archives.keys(),
+    require({'id', 'version', 'platforms'} <= set(manifest) <= {'id', 'version', 'platforms', 'notes'}
+            and manifest['id'] == APP_ID
+            and manifest['version'] == tag[1:] and manifest['platforms'].keys() == archives.keys()
+            and ('notes' not in manifest or (isinstance(manifest['notes'], str) and len(manifest['notes']) <= 8192)),
             'Invalid NSH app or platforms')
     expected = {LATEST, SIGNATURE}
 
@@ -292,7 +294,9 @@ def assets(repo, item, allowed):
                 (repo in (SOURCE, PUBLIC) and item['draft'] is True and re.fullmatch(
                     re.escape(base) + r'untagged-[0-9a-f]+/' + re.escape(name), url)),
                 'Invalid asset URL')
-        if name in (SUMS, PATCH_SUMS, UPDATE_SUMS, LATEST, SIGNATURE):
+        if name == LATEST:
+            require(a['size'] <= 16384, 'Oversized manifest')
+        elif name in (SUMS, PATCH_SUMS, UPDATE_SUMS, SIGNATURE):
             require(a['size'] <= 4096, 'Oversized manifest')
         elif name.endswith('.update.json'):
             require(a['size'] <= 4 * 1024 * 1024, 'Oversized update manifest')
