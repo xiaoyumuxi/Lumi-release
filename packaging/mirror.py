@@ -1,5 +1,6 @@
 """Mirror one stable Lumi tag; run in Lumi-release CI or locally with gh."""
 import argparse
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -31,6 +32,13 @@ def sync_tag(history, public, tag, *, include_bases=False):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         files = ra.source_files(history, tag, root)
+        # source_files has verified the signature and bound the manifest to this tag.
+        notes = json.loads((root / ra.LATEST).read_bytes()).get('notes', '').strip() if ra.LATEST in files else ''
+        body = NOTES + '\n\n' + notes if notes else NOTES
+
+        def needs_notes(item):
+            return bool(notes) and (item.get('body') or '').replace('\r\n', '\n').strip() == NOTES
+
         expected = {name: a['digest'] for name, a in files.items()}
         bsdiff_patches = {n for n in files if n.endswith('.bsdiff') and n != ra.PATCH_SUMS}
         ra.require(bool(bsdiff_patches) == (ra.PATCH_SUMS in files), 'Incomplete patch set; retry after delta job')
@@ -69,7 +77,7 @@ def sync_tag(history, public, tag, *, include_bases=False):
                      if f'{ra.installers(tag)[suffix]}.from-{old[1:]}.bsdiff' in bsdiff_patches}
             for old in sorted(bases, key=ra.version):
                 sync_tag(history, public, old)
-        if target and ra.stable(target) and not paths:
+        if target and ra.stable(target) and not paths and not needs_notes(target):
             print(tag, 'already synchronized')
             return
         ra.verify_uploaded(ra.SOURCE, history[tag], expected)
@@ -80,12 +88,18 @@ def sync_tag(history, public, tag, *, include_bases=False):
                        ra.positive(target['id']) and not target['assets'], 'Unexpected new draft')
         ra.upload_missing(ra.PUBLIC, target, existing, paths)
         verified = ra.verify_uploaded(ra.PUBLIC, target, expected)
+        add_notes = needs_notes(verified)
+        fields = ['-f', 'body=' + body] if add_notes else []
         if verified['draft']:
             ra.require(verified['name'] == 'Lumi ' + tag and verified['body'] == NOTES, 'Draft changed')
             latest = not any(ra.stable(r) and ra.version(t) > ra.version(tag) for t, r in public.items())
-            ra.api(ra.PUBLIC, f"/{verified['id']}", '-X', 'PATCH', '-F', 'draft=false',
-                   '-f', 'make_latest=' + str(latest).lower())
+            fields.extend(['-F', 'draft=false', '-f', 'make_latest=' + str(latest).lower()])
+        if fields:
+            ra.api(ra.PUBLIC, f"/{verified['id']}", '-X', 'PATCH', *fields)
             verified = ra.verify_uploaded(ra.PUBLIC, dict(verified, draft=False), expected)
+            if add_notes:
+                ra.require(verified['body'].replace('\r\n', '\n').strip() == body.replace('\r\n', '\n'),
+                           'Mirrored release notes differ')
         ra.require(ra.stable(verified), 'Mirror not published')
         print(tag, 'synchronized and verified')
 
