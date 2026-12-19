@@ -49,10 +49,12 @@ def sync_tag(history, public, tag, *, include_bases=False):
                            'Conflicting mirror asset: ' + name)
 
         paths = []
-        for name in sorted(files, key=lambda n: (n not in full and n not in uzips, n in (ra.PATCH_SUMS, ra.UPDATE_SUMS), n)):
+        fetched = {ra.SUMS, ra.PATCH_SUMS, ra.UPDATE_SUMS, ra.LATEST, ra.SIGNATURE}
+        last = {ra.PATCH_SUMS, ra.UPDATE_SUMS, ra.LATEST}
+        for name in sorted(files, key=lambda n: (n not in full and n not in uzips, n in last, n)):
             if name in existing:
                 continue
-            path = root / name if name in (ra.SUMS, ra.PATCH_SUMS, ra.UPDATE_SUMS) else ra.download(files[name], root)
+            path = root / name if name in fetched else ra.download(files[name], root)
             if name in bsdiff_patches:
                 with path.open('rb') as stream:
                     header = stream.read(32)

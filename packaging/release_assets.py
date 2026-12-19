@@ -1,8 +1,13 @@
 """Shared, closed Lumi release format. No paths or endpoints from callers or release notes."""
+import base64
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import stat
 import subprocess
+import tempfile
 
 SOURCE = 'xiaoyumuxi/Lumi'
 PUBLIC = 'xiaoyumuxi/Lumi-release'
@@ -40,6 +45,144 @@ def update_zips(tag):
 def update_manifests(tag):
     version(tag)
     return {plat: f'Lumi-{tag[1:]}-{plat}.update.json' for plat in DESKTOP_PLATFORMS}
+
+
+NSH_PLATFORMS = {'macOS-arm64': 'macos-aarch64', 'Windows-x64': 'windows-x86_64'}
+LATEST = 'latest.json'
+SIGNATURE = LATEST + '.sig'
+APP_ID = 'io.github.xiaoyumuxi.lumi'
+WINDOWS_EXES = {'Lumi.exe', 'Lumi-ui.exe', 'lumi-core.exe', 'rill.exe',
+                'lumi-tailscale.exe', 'lumi-tun-helper.exe'}
+
+
+def updater_public():
+    if os.getenv('GITHUB_REPOSITORY') == PUBLIC:
+        return os.environ['NSH_UPDATER_PUBLIC_KEY']
+    config = json.loads((Path(__file__).resolve().parent.parent / 'nsh.json').read_bytes())
+    return config['updater']['publicKey']
+
+
+def app_entries(zf, prefix=''):
+    """Reject unsafe or ambiguous installation paths before reading any payload."""
+    entries = {}
+    seen = set()
+    require(sum(i.file_size for i in zf.infolist()) <= 1024**3, 'Oversized app')
+    for item in zf.infolist():
+        path = item.filename.removeprefix(prefix)
+        mode = item.external_attr >> 16
+        require(item.orig_filename == prefix + path == item.filename and '\\' not in path and ':' not in path
+                and not any(c in ('', '.', '..') or c.endswith((' ', '.')) for c in path.split('/'))
+                and path.casefold() not in seen and stat.S_IFMT(mode) in (0, stat.S_IFREG)
+                and not mode & 0o7000, 'Unsafe app ZIP entry')
+        seen.add(path.casefold())
+        entries[path] = item
+    for path in seen:
+        parts = path.split('/')
+        require(not any('/'.join(parts[:i]) in seen for i in range(1, len(parts))), 'ZIP file/directory collision')
+    return entries
+
+
+def windows_layout(zf, tag, public, *, native=False, baseline=False):
+    """Return False only for a complete, verified legacy nested baseline."""
+    entries = app_entries(zf, 'Lumi/' if native else '')
+    nested = baseline and 'ui/Lumi.exe' in entries and 'Lumi-ui.exe' not in entries
+    resources = 'ui/nsh/' if nested else 'nsh/'
+    binaries = (WINDOWS_EXES - {'Lumi-ui.exe'} | {'ui/Lumi.exe'}) if nested else WINDOWS_EXES
+    required = binaries | {resources + 'app.json', resources + 'assets/nsh-updater.json'}
+    require(required <= entries.keys(), 'Incomplete Rust app')
+    for path, item in entries.items():
+        parts = path.casefold().split('/')
+        require(parts[0] not in ('lumi', 'nsh' if nested else 'ui')
+                and 'bundle.nshc' not in parts and 'nexa-core.exe' not in parts
+                and (not path.lower().endswith('.exe') or path in binaries)
+                and not re.search(r'[<>"|?*\x00-\x1f]', path)
+                and not re.fullmatch(r'unins[0-9]{3}\.(dat|msg)', path.casefold())
+                and ('nsh' not in parts or (path.startswith(resources) and parts.count('nsh') == 1)),
+                'Mixed Windows app layout: ' + path)
+        if path in binaries:
+            require(item.file_size and (item.external_attr >> 16) & 0o111, 'Missing executable mode: ' + path)
+    for name, fields in [('app.json', {'name': 'Lumi'}),
+                         ('assets/nsh-updater.json', {'github': PUBLIC, 'publicKey': public})]:
+        meta = json.loads(zf.read(entries[resources + name]))
+        expected = dict(fields, id=APP_ID, version=tag[1:])
+        require(isinstance(meta, dict) and all(meta.get(k) == v for k, v in expected.items()),
+                'Wrong packaged ' + name)
+    return not nested
+
+
+def nsh_base(tag):
+    version(tag)
+    return f'https://github.com/{PUBLIC}/releases/download/{tag}'
+
+
+def nsh_archives(tag):
+    version(tag)
+    return {'macos-aarch64': f'Lumi-{tag[1:]}-macos-aarch64.tar.gz',
+            'windows-x86_64': f'Lumi-{tag[1:]}-windows-x86_64.zip'}
+
+
+def nsh_previous(history, tag):
+    return max((t for t, item in history.items() if (0, 1, 0) <= version(t) < version(tag)
+                and stable(item) and any(a['name'] == LATEST for a in item['assets'])),
+               key=version, default=None)
+
+
+def nsh_names(tag, old):
+    if version(tag) < (0, 1, 0):
+        return set()
+    names = set(nsh_archives(tag).values()) | {LATEST, SIGNATURE}
+    if old:
+        require((0, 1, 0) <= version(old) < version(tag), 'Invalid NSH baseline')
+        names.update(f'Lumi-{tag[1:]}-{p}.from-{old[1:]}.patch' for p in nsh_archives(tag))
+    return names
+
+
+def verify_signature(directory, public):
+    # NSH 0.10.0 signs the context and the exact JSON bytes, not a JSON reserialization.
+    key = base64.b64decode(public, validate=True)
+    sig = base64.b64decode((directory / SIGNATURE).read_bytes().strip(), validate=True)
+    require(len(key) == 32 and len(sig) == 64, 'Invalid NSH key or signature length')
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        root = Path(tmp)
+        (root / 'public.der').write_bytes(bytes.fromhex('302a300506032b6570032100') + key)
+        (root / 'signature').write_bytes(sig)
+        (root / 'message').write_bytes(b'nsh-updater-manifest\0' + (directory / LATEST).read_bytes())
+        result = subprocess.run(['openssl', 'pkeyutl', '-verify', '-rawin', '-pubin', '-keyform', 'DER',
+                                 '-inkey', 'public.der', '-sigfile', 'signature', '-in', 'message'],
+                                cwd=root, capture_output=True, timeout=30)
+        require(result.returncode == 0, 'NSH signature verification failed (requires OpenSSL 3)')
+
+
+def verify_nsh(tag, old, files, directory, public):
+    verify_signature(directory, public)
+    manifest = json.loads((directory / LATEST).read_bytes())
+    archives = nsh_archives(tag)
+    require(set(manifest) == {'id', 'version', 'platforms'} and manifest['id'] == APP_ID
+            and manifest['version'] == tag[1:] and manifest['platforms'].keys() == archives.keys(),
+            'Invalid NSH app or platforms')
+    expected = {LATEST, SIGNATURE}
+
+    def check(name, entry):
+        require(name in files and entry['url'] == nsh_base(tag) + '/' + name
+                and positive(entry['size']) and entry['size'] == files[name]['size']
+                and 'sha256:' + entry['sha256'] == files[name]['digest'], 'Invalid NSH asset: ' + name)
+        expected.add(name)
+
+    for platform, name in archives.items():
+        entry = manifest['platforms'][platform]
+        fields = {'url', 'size', 'sha256'}
+        require(set(entry) in (fields, fields | {'deltas'}), 'Unexpected NSH fields')
+        check(name, entry)
+        if 'deltas' in entry:
+            require(old and isinstance(entry['deltas'], list) and len(entry['deltas']) == 1,
+                    'Unexpected NSH delta')
+            delta = entry['deltas'][0]
+            require(set(delta) == fields | {'base', 'result', 'from'} and delta['from'] == old[1:]
+                    and all(re.fullmatch('[0-9a-f]{64}', delta[k]) for k in ('base', 'result')),
+                    'Invalid NSH delta')
+            check(f'Lumi-{tag[1:]}-{platform}.from-{old[1:]}.patch', delta)
+            require(delta['size'] * 10 <= entry['size'] * 9, 'Oversized NSH delta')
+    require(expected == files.keys() & nsh_names(tag, old), 'Orphan NSH attachment')
 
 
 def worthwhile(size, full):
@@ -102,6 +245,9 @@ def previous_update(history, tag):
         if version(old) >= current or not stable(item):
             continue
         names = {a['name'] for a in item['assets']}
+        # The TSX/nexa-core installation predates the Rust desktop layout.
+        if version(old) < (0, 1, 0) <= current:
+            continue
         for plat, name in update_zips(old).items():
             if name in names and plat not in result:
                 result[plat] = old
@@ -143,10 +289,10 @@ def assets(repo, item, allowed):
         url = a['browser_download_url']
         # GitHub may use a temporary tag for unpublished drafts. Never fetch that URL.
         require(url == base + tag + '/' + name or
-                (repo == PUBLIC and item['draft'] is True and re.fullmatch(
+                (repo in (SOURCE, PUBLIC) and item['draft'] is True and re.fullmatch(
                     re.escape(base) + r'untagged-[0-9a-f]+/' + re.escape(name), url)),
                 'Invalid asset URL')
-        if name in (SUMS, PATCH_SUMS, UPDATE_SUMS):
+        if name in (SUMS, PATCH_SUMS, UPDATE_SUMS, LATEST, SIGNATURE):
             require(a['size'] <= 4096, 'Oversized manifest')
         elif name.endswith('.update.json'):
             require(a['size'] <= 4 * 1024 * 1024, 'Oversized update manifest')
@@ -172,7 +318,7 @@ def check_sums(files, manifest, names, directory):
     require(expected and sorted(lines) == sorted(expected), 'Invalid ' + manifest)
 
 
-def source_files(history, tag, directory, *, baseline=False):
+def source_files(history, tag, directory, *, baseline=False, public=None):
     item = history[tag]
     require(item['tag_name'] == tag and stable(item), 'Not a published stable release')
     full = set(installers(tag).values())
@@ -181,13 +327,22 @@ def source_files(history, tag, directory, *, baseline=False):
     umanifests = set(update_manifests(tag).values())
     udeltas = update_delta_names(history, tag) if tag != 'v0.0.1' else {}
     allowed = full | patches.keys() | uzips | umanifests | udeltas.keys() | {SUMS, PATCH_SUMS, UPDATE_SUMS}
-    files = assets(SOURCE, item, allowed)
+    old = nsh_previous(history, tag)
+    native = nsh_names(tag, old)
+    files = assets(SOURCE, item, allowed | native)
     require(SUMS in files and (baseline or full <= files.keys()), 'Missing installers or SHA256SUMS')
     if tag == 'v0.0.1':
         require(files[SUMS]['digest'] == 'sha256:' + FIRST_SUMS and PATCH_SUMS not in files and UPDATE_SUMS not in files,
                 'Changed legacy release')
     directory.mkdir(exist_ok=True)
     check_sums(files, SUMS, full & files.keys(), directory)
+    if native:
+        require({LATEST, SIGNATURE} | uzips <= files.keys(), 'Incomplete NSH release')
+        if public is None:
+            public = updater_public()
+        for name in (LATEST, SIGNATURE):
+            download(files[name], directory)
+        verify_nsh(tag, old, files, directory, public)
     for name in patches.keys() & files.keys():
         require(worthwhile(files[name]['size'], files[patches[name]]['size']), 'Oversized patch')
     if PATCH_SUMS in files:

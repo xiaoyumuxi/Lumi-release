@@ -29,6 +29,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
+          NSH_UPDATER_PUBLIC_KEY: ${{ vars.NSH_UPDATER_PUBLIC_KEY }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
             python3 -B packaging/mirror.py --latest
